@@ -12,7 +12,7 @@ const out = path.resolve('exports');
 const hash = s => createHash('sha256').update(s).digest('hex');
 const pause = async message => {
   const rl = createInterface({input:process.stdin,output:process.stdout});
-  try { await rl.question(message); } finally { rl.close(); }
+  try { return await rl.question(message); } finally { rl.close(); }
 };
 async function save(file, content) {
   await writeFile(file + '.tmp',content,{mode:0o600});
@@ -50,11 +50,21 @@ try {
     await pause('Sign in manually, then press Enter here. ');
   } else {
     await mkdir(out,{recursive:true,mode:0o700});
-    await page.goto(project,{waitUntil:'domcontentloaded'});
+    await page.goto(root,{waitUntil:'domcontentloaded',timeout:45000}).catch(e=>console.log('[browser] Initial navigation incomplete; inspect VNC manually.'));
     const projectId = new URL(project).pathname.split('/')[2];
     const projectSelector = 'div[data-sidebar-project-kind][data-sidebar-project-container-id="project:' + projectId + '"]';
-    await pause('Complete any required sign-in manually. Open the exact project in VNC, expand its sidebar, then press Enter. ');
-    page = await selectTab(project, projectSelector+' [role="list"][aria-label]');
+    async function waitForProject(){
+      for(;;){
+        const action=await pause('In VNC, complete any verification/sign-in manually, select the intended workspace and open the project. Expand sidebar. Enter to check, q to quit: ');
+        if(action.trim().toLowerCase()==='q') return null;
+        try{return await selectTab(project,projectSelector+' [role="list"][aria-label]');}
+        catch(e){console.log('[AUTH_REQUIRED_OR_PROJECT_NOT_READY]',e.message);}
+      }
+    }
+    let active=await waitForProject();
+    if(!active)return;
+    page=active;
+    for(;;){
     console.log('[browser] project tab selected');
     const container = page.locator(projectSelector);
     const list = container.locator('[role="list"][aria-label]');
@@ -104,9 +114,22 @@ try {
     rows.forEach((r,i)=>console.log(i+1,r.title));
     const rl=createInterface({input:process.stdin,output:process.stdout});
     let selected;
-    try { selected=await rl.question('Select chat numbers, all, or index (save list only): '); } finally {rl.close();}
+    try { selected=await rl.question('Select chat numbers, all, resume (missing snapshots), or index: '); } finally {rl.close();}
     if(selected.trim()==='index'){console.log('Index saved.');}
-    const indexes=selected.trim()==='index'?[]:selected.trim()==='all'?rows.map((_,i)=>i):[...new Set(selected.split(',').map(s=>Number(s.trim())-1))];
+    const choice=selected.trim().toLowerCase();
+    let indexes=choice==='index'?[]:choice==='all'||choice==='resume'?rows.map((_,i)=>i):[...new Set(selected.split(',').map(s=>Number(s.trim())-1))];
+    if(choice==='resume'){
+      const pending=[];
+      for(const i of indexes){
+        try{
+          const saved=JSON.parse(await readFile(path.join(out,rows[i].id+'.json'),'utf8'));
+          const md=await readFile(path.join(out,rows[i].id+'.md'),'utf8');
+          if(saved.projectId!==projectId || saved.id!==rows[i].id || !saved.messages?.length || !md.trim())pending.push(i);
+        }catch{pending.push(i);}
+      }
+      indexes=pending;
+      console.log('Pending snapshots:',indexes.length);
+    }
     if(indexes.some(i=>!Number.isInteger(i)||i<0||i>=urls.length)) throw Error('Invalid selection');
     let failures=0;
     for(const i of indexes){
@@ -115,7 +138,8 @@ try {
         // Open via the visible UI manually; never retry a security challenge automatically.
         const selector='[data-user-message-bubble="true"], [data-markdown-text-style="assistant-message"], [data-message-author-role]';
         console.log('Open this chat in VNC via the project list:',rows[i].title);
-        await pause('After the conversation is visible, scroll/load its history and press Enter. ');
+        const action=await pause('After the conversation is visible, scroll/load its history and press Enter. Type q to stop this batch: ');
+        if(action.trim().toLowerCase()==='q')break;
         const idExpected=rows[i].id;
         const candidates=context.pages().filter(p=>{
           if(p.isClosed())return false;
@@ -158,5 +182,11 @@ try {
       }catch(e){failures++;console.error('Failed',rows[i].title,e.message);break;}
     }
     if(failures)process.exitCode=1;
+    const next=await pause('Batch finished. Enter to start another batch in the same browser, q to exit: ');
+    if(next.trim().toLowerCase()==='q')break;
+    active=await waitForProject();
+    if(!active)break;
+    page=active;
+    }
   }
 } finally {await context.close().catch(()=>{});}
