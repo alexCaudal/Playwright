@@ -9,6 +9,18 @@ const mode = process.argv[2];
 const project = process.argv[3];
 const root = 'https://chatgpt.com';
 const out = path.resolve('exports');
+function projectRoute(url, projectId, chatId=null){
+  try{
+    const u=new URL(url);
+    const p=u.pathname.split('/').filter(Boolean);
+    if(u.origin!==root || p[0]!=='g')return false;
+    if(p[1]!==projectId && !(p[1]?.startsWith(projectId+'-') && /^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(p[1].slice(projectId.length+1))))return false;
+    return chatId===null ? p.length===3 && p[2]==='project' :
+      (p.length===4 && p[2]==='c' && p[3]===chatId) ||
+      (p.length===5 && p[2]==='shared' && p[3]==='c' && p[4]===chatId);
+  }catch{return false;}
+}
+
 const hash = s => createHash('sha256').update(s).digest('hex');
 const pause = async message => {
   const rl = createInterface({input:process.stdin,output:process.stdout});
@@ -38,7 +50,7 @@ try {
     const target = new URL(expected);
     const candidates = context.pages().filter(p=>{
       if(p.isClosed()) return false;
-      try { const u=new URL(p.url()); return u.origin===target.origin && u.pathname.replace(/\/$/,'')===target.pathname.replace(/\/$/,''); } catch {return false;}
+      try { const u=new URL(p.url()); return projectRoute(u.href,target.pathname.split('/')[2]); } catch {return false;}
     });
     for(const p of candidates){
       try { if(await p.locator(selector).first().isVisible()) return p; } catch {}
@@ -78,7 +90,7 @@ try {
       for(const row of rows){
         if(!row.url || !/^[a-zA-Z0-9-]+$/.test(row.id)) continue;
         const u=new URL(row.url);
-        if(u.origin===root && ['/g/'+projectId+'/c/'+row.id,'/g/'+projectId+'/shared/c/'+row.id].includes(u.pathname)) found.set(row.id,row);
+        if(projectRoute(u.href,projectId,row.id)) found.set(row.id,row);
       }
     }
     await collect();
@@ -101,7 +113,7 @@ try {
       const u=new URL(row.url);
       const parts=u.pathname.split('/').filter(Boolean);
       const id=parts.at(-1);
-      if(u.origin!==root || !/^[a-zA-Z0-9-]+$/.test(id) || !['/g/'+projectId+'/c/'+id,'/g/'+projectId+'/shared/c/'+id].includes(u.pathname)) continue;
+      if(!/^[a-zA-Z0-9-]+$/.test(id) || !projectRoute(u.href,projectId,id)) continue;
       const old=found.get(id);
       if(!old || u.pathname.includes('/shared/c/')) found.set(id,{id,title:old?.title || row.title,url:row.url});
     }
@@ -131,20 +143,23 @@ try {
     }
     if(indexes.some(i=>!Number.isInteger(i)||i<0||i>=urls.length)) throw Error('Invalid selection');
     let failures=0;
-    for(const i of indexes){
+    let savedCount=0, skipped=0;
+    batch: for(const i of indexes){
       const url=urls[i];
+      for(;;){
       try{
         // Open via the visible UI manually; never retry a security challenge automatically.
         const selector='[data-user-message-bubble="true"], [data-markdown-text-style="assistant-message"], [data-message-author-role]';
         console.log('Open this chat in VNC via the project list:',rows[i].title);
-        const action=await pause('After the conversation is visible, press Enter to scan its rendered history. Type q to stop this batch: ');
-        if(action.trim().toLowerCase()==='q')break;
+        const action=await pause('After the conversation is visible, press Enter to scan its rendered history. Type s to skip or q to stop this batch: ');
+        if(action.trim().toLowerCase()==='q')break batch;
+        if(action.trim().toLowerCase()==='s'){skipped++;continue batch;}
         const idExpected=rows[i].id;
         const candidates=context.pages().filter(p=>{
           if(p.isClosed())return false;
           try{
             const u=new URL(p.url());
-            return u.origin===root && ['/g/'+projectId+'/c/'+idExpected,'/g/'+projectId+'/shared/c/'+idExpected].includes(u.pathname);
+            return projectRoute(u.href,projectId,idExpected);
           }catch{return false;}
         });
         page=undefined;
@@ -246,8 +261,18 @@ try {
         await save(file,JSON.stringify({...payload,digest,capturedAt:new Date().toISOString(),scanReport,completeness:'rendered scroll traversal; not independently verified'},null,2)+'\n');
         await save(path.join(out,id+'.md'), '# '+title+'\n\nSource: '+url+'\n\n'+messages.map(m=>'## '+m.role+'\n\n'+m.text).join('\n\n'));
         console.log('Saved',id,'messages:',messages.length);
-      }catch(e){failures++;console.error('Failed',rows[i].title,e.message);break;}
+        savedCount++;
+        continue batch;
+      }catch(e){
+        failures++;console.error('Failed',rows[i].title,e.message);
+        const next=await pause('Inspect VNC manually. Type r to retry this chat after restoring access, s to skip, or q to stop: ');
+        if(next.trim().toLowerCase()==='r')continue;
+        if(next.trim().toLowerCase()==='s'){skipped++;continue batch;}
+        break batch;
+      }
+      }
     }
+    console.log('[batch report]',JSON.stringify({saved:savedCount,skipped,failedAttempts:failures,selected:indexes.length}));
     if(failures)process.exitCode=1;
     const next=await pause('Batch finished. Enter to start another batch in the same browser, q to exit: ');
     if(next.trim().toLowerCase()==='q')break;
