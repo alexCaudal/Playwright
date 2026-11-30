@@ -1,0 +1,16 @@
+{
+  "name": "chat-project-exporter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "login": "node exporter.mjs login",
+    "export": "node exporter.mjs export"
+  },
+  "dependencies": {
+    "playwright": "^1.51.1"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
