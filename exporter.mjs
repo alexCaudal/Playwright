@@ -78,7 +78,7 @@ try {
       for(const row of rows){
         if(!row.url || !/^[a-zA-Z0-9-]+$/.test(row.id)) continue;
         const u=new URL(row.url);
-        if(u.origin===root && u.pathname==='/g/'+projectId+'/c/'+row.id) found.set(row.id,row);
+        if(u.origin===root && ['/g/'+projectId+'/c/'+row.id,'/g/'+projectId+'/shared/c/'+row.id].includes(u.pathname)) found.set(row.id,row);
       }
     }
     await collect();
@@ -96,7 +96,7 @@ try {
     }
     if(await list.getByRole('button',{name:'Show more',exact:true}).isVisible()) throw Error('Pagination incomplete; export stopped.');
     // Prefer original links from the central project list, including shared routes.
-    const central=await page.locator('main a[href]').evaluateAll(nodes=>nodes.map(a=>({url:a.href,title:a.innerText.split('\n')[0].trim()})));
+    const central=await page.locator('main a[href]').evaluateAll(nodes=>nodes.map(a=>({url:a.href,title:a.querySelector('[data-thread-title]')?.textContent?.trim() || a.innerText.split('\n').map(x=>x.trim()).filter(Boolean).find(x=>! /^[A-Z]{2}$/.test(x)) || '(untitled)'})));
     for(const row of central){
       const u=new URL(row.url);
       const parts=u.pathname.split('/').filter(Boolean);
@@ -123,7 +123,7 @@ try {
         try{
           const saved=JSON.parse(await readFile(path.join(out,rows[i].id+'.json'),'utf8'));
           const md=await readFile(path.join(out,rows[i].id+'.md'),'utf8');
-          if(saved.projectId!==projectId || saved.id!==rows[i].id || !saved.messages?.length || !md.trim())pending.push(i);
+          if(saved.schemaVersion!==3 || saved.projectId!==projectId || saved.id!==rows[i].id || !saved.messages?.length || !md.trim())pending.push(i);
         }catch{pending.push(i);}
       }
       indexes=pending;
@@ -137,7 +137,7 @@ try {
         // Open via the visible UI manually; never retry a security challenge automatically.
         const selector='[data-user-message-bubble="true"], [data-markdown-text-style="assistant-message"], [data-message-author-role]';
         console.log('Open this chat in VNC via the project list:',rows[i].title);
-        const action=await pause('After the conversation is visible, scroll/load its history and press Enter. Type q to stop this batch: ');
+        const action=await pause('After the conversation is visible, press Enter to scan its rendered history. Type q to stop this batch: ');
         if(action.trim().toLowerCase()==='q')break;
         const idExpected=rows[i].id;
         const candidates=context.pages().filter(p=>{
@@ -148,34 +148,102 @@ try {
           }catch{return false;}
         });
         page=undefined;
+        for(const p of context.pages().filter(p=>!p.isClosed())){
+          console.log('[tab]',new URL(p.url()).pathname, 'expected:',idExpected,'messages:',await p.locator(selector).count());
+        }
         for(const p of candidates){
-          if(/just a moment/i.test(await p.title()))continue;
-          if(await p.locator(selector).first().isVisible()){page=p;break;}
+          if(/just a moment|verify you are human/i.test(await p.title()))continue;
+          const visible=await p.locator(selector).evaluateAll(ns=>ns.some(n=>n.getBoundingClientRect().height>0 && getComputedStyle(n).visibility==='visible'));
+          if(visible){page=p;break;}
         }
         if(!page)throw Error('Expected conversation is not visibly loaded; stop export and restore access manually.');
-        const messages=await page.locator(selector).evaluateAll(nodes=>{
-          const set=new Set(nodes);
-          return nodes.filter(n=>{
-            for(let p=n.parentElement;p;p=p.parentElement)if(set.has(p))return false;
-            return n.getClientRects().length>0;
-          }).map(n=>{
-            const role=n.getAttribute('data-message-author-role') || (n.matches('[data-user-message-bubble]')?'user':'assistant');
-            const id=n.getAttribute('data-message-id') || n.querySelector('[data-dil-source-message-id]')?.getAttribute('data-dil-source-message-id') || null;
-            return {role,id,text:n.innerText.trim()};
-          }).filter(m=>m.text);
-        });
+        const expectedPath=new URL(page.url()).pathname;
+        const sc=page.locator('[class*="scrollContainer-"]').filter({has:page.locator(selector)});
+        if(await sc.count()!==1)throw Error('Cannot identify unique conversation scroll container.');
+        const blocks=new Map(), edges=new Map(), warnings=new Set();
+        let scans=0, endReached=false, previous=[];
+        async function snapshot(){
+          if(new URL(page.url()).pathname!==expectedPath)throw Error('Conversation changed during scan.');
+          const result=await sc.evaluate((root,selector)=>{
+            const bounds=root.getBoundingClientRect();
+            const turns=[...root.querySelectorAll('[data-turn-key]')].filter(n=>n.getClientRects().length);
+            return {top:root.scrollTop,max:Math.max(0,root.scrollHeight-root.clientHeight),height:root.clientHeight,turns:turns.map(t=>{
+              const nodes=[...t.querySelectorAll(selector)];
+              const set=new Set(nodes);
+              return {key:t.getAttribute('data-turn-key'),position:t.getBoundingClientRect().top-bounds.top+root.scrollTop,messages:nodes.filter(n=>{
+                for(let p=n.parentElement;p&&p!==t;p=p.parentElement)if(set.has(p))return false;
+                return n.getClientRects().length>0 && getComputedStyle(n).visibility==='visible';
+              }).map(n=>({
+                role:n.getAttribute('data-message-author-role') || (n.matches('[data-user-message-bubble]')?'user':'assistant'),
+                id:n.getAttribute('data-message-id') || n.querySelector('[data-dil-source-message-id]')?.getAttribute('data-dil-source-message-id') || null,
+                text:n.innerText.trim()
+              })).filter(m=>m.text)};
+            })};
+          },selector);
+          if(!result.turns.length)throw Error('No rendered turn keys; scan stopped, inspect browser manually.');
+          return result;
+        }
+        await sc.evaluate(n=>{n.scrollTop=0;});
+        await page.waitForTimeout(500);
+        let startReached=false;
+        for(let step=0;step<2000;step++){
+          let snap=await snapshot();
+          // Allow virtualized content to settle before accumulating.
+          for(let attempt=0;attempt<5;attempt++){
+            await page.waitForTimeout(250);
+            const next=await snapshot();
+            const signature=x=>JSON.stringify(x.turns.map(t=>[t.key,t.messages]));
+            const stable=signature(next)===signature(snap) && Math.abs(next.top-snap.top)<2;
+            snap=next;
+            if(stable)break;
+            if(attempt===4)warnings.add('Some snapshots did not settle');
+          }
+          if(step===0)startReached=snap.top<3;
+          scans++;
+          const keys=snap.turns.map(t=>t.key);
+          if(previous.length&&!keys.some(k=>previous.includes(k)))warnings.add('Adjacent snapshots had no shared turn key');
+          previous=keys;
+          for(let j=0;j<snap.turns.length;j++){
+            const t=snap.turns[j];
+            if(!t.key){warnings.add('Missing turn key');continue;}
+            const old=blocks.get(t.key);
+            if(old && JSON.stringify(old.messages)!==JSON.stringify(t.messages)){
+              warnings.add('Turn content changed during scan');
+              if(JSON.stringify(t.messages).length>=JSON.stringify(old.messages).length)blocks.set(t.key,t);
+            }else if(!old)blocks.set(t.key,t);
+            if(j>0&&keys[j-1]!==t.key){
+              if(!edges.has(keys[j-1]))edges.set(keys[j-1],new Set());
+              edges.get(keys[j-1]).add(t.key);
+            }
+          }
+          if(step%10===0)console.log('[scan]',Math.round(snap.top),'/',Math.round(snap.max),'turns:',blocks.size);
+          if(snap.top>=snap.max-3){endReached=true;break;}
+          const target=Math.min(snap.max,snap.top+Math.max(50,snap.height*0.45));
+          await sc.evaluate((n,y)=>{n.scrollTop=y;},target);
+          await page.waitForTimeout(250);
+        }
+        const ordered=[...blocks.values()];
+        // First encounter during forward traversal preserves order; validate observed edges.
+        const ranks=new Map(ordered.map((t,i)=>[t.key,i]));
+        for(const [from,tos] of edges)for(const to of tos)if(ranks.get(from)>=ranks.get(to))warnings.add('Observed turn ordering conflict');
+        if(!startReached||!endReached)warnings.add('Scroll boundaries not both reached');
+        if(ordered.some(t=>!t.messages.length))warnings.add('One or more turns had no recognized text');
+        const scanReport={scans,turns:ordered.length,startReached,endReached,warnings:[...warnings]};
+        console.log('[scan report]',JSON.stringify(scanReport));
+        if(!startReached||!endReached)throw Error('Incomplete traversal; no final snapshot written');
+        const messages=ordered.flatMap(t=>t.messages.map((m,i)=>({...m,turnKey:t.key,positionInTurn:i})));
         messages.forEach((m,i)=>{m.index=i+1;m.textHash=hash(m.text);});
         console.log('Parsed roles:',JSON.stringify(messages.reduce((a,m)=>(a[m.role]=(a[m.role]||0)+1,a),{})));
         if(!messages.length) throw Error('No rendered messages');
         const id=new URL(url).pathname.split('/').filter(Boolean).at(-1);
-        const title=rows[i].title || await page.title();
-        const payload={schemaVersion:2,id,projectId,url:page.url(),title,messages};
+        const title=await page.title() || rows[i].title;
+        const payload={schemaVersion:3,id,projectId,url:page.url(),title,messages};
         const digest=hash(JSON.stringify(payload));
         const file=path.join(out,id+'.json');
         let old;
         try {old=JSON.parse(await readFile(file,'utf8'));} catch(e){if(e.code!=='ENOENT')throw e;}
-        if(old?.digest===digest){console.log('Unchanged',id);continue;}
-        await save(file,JSON.stringify({...payload,digest,capturedAt:new Date().toISOString(),completeness:'visible DOM only; not independently verified'},null,2)+'\n');
+        if(old?.digest===digest){console.log('Unchanged',id);}
+        await save(file,JSON.stringify({...payload,digest,capturedAt:new Date().toISOString(),scanReport,completeness:'rendered scroll traversal; not independently verified'},null,2)+'\n');
         await save(path.join(out,id+'.md'), '# '+title+'\n\nSource: '+url+'\n\n'+messages.map(m=>'## '+m.role+'\n\n'+m.text).join('\n\n'));
         console.log('Saved',id,'messages:',messages.length);
       }catch(e){failures++;console.error('Failed',rows[i].title,e.message);break;}
