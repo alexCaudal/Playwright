@@ -1,0 +1,7 @@
+node_modules/
+.browser-profile/
+playwright/.auth/
+exports/
+.env
+.env.*
+*.log
