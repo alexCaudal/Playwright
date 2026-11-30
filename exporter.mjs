@@ -22,17 +22,41 @@ if (!['login','export'].includes(mode)) throw Error('Use login or export');
 if (mode === 'export' && (!project || new URL(project).origin !== root || !/^\/g\/[^/]+\/project\/?$/.test(new URL(project).pathname))) throw Error('Supply the exact ChatGPT project URL');
 const context = await chromium.launchPersistentContext('.browser-profile',{headless:false});
 try {
-  const page = context.pages()[0] || await context.newPage();
+  let page = context.pages()[0] || await context.newPage();
+  const observed = new WeakSet();
+  function observe(p) {
+    if(observed.has(p)) return;
+    observed.add(p);
+    console.log('[browser] tab opened');
+    p.on('close',()=>console.log('[browser] tab closed'));
+    p.on('crash',()=>console.log('[browser] tab crashed'));
+  }
+  context.pages().forEach(observe);
+  context.on('page',observe);
+  context.on('close',()=>console.log('[browser] context closed'));
+  async function selectTab(expected, selector) {
+    const target = new URL(expected);
+    const candidates = context.pages().filter(p=>{
+      if(p.isClosed()) return false;
+      try { const u=new URL(p.url()); return u.origin===target.origin && u.pathname.replace(/\/$/,'')===target.pathname.replace(/\/$/,''); } catch {return false;}
+    });
+    for(const p of candidates){
+      try { if(await p.locator(selector).first().isVisible()) return p; } catch {}
+    }
+    throw Error('No controlled tab with the expected page and visible content. Open the project in the Chromium window launched by this script; if Google opened a different browser profile, it may not belong to this context. Controlled tabs: '+context.pages().filter(p=>!p.isClosed()).length);
+  }
   if(mode==='login'){
     await page.goto(root);
     await pause('Sign in manually, then press Enter here. ');
   } else {
     await mkdir(out,{recursive:true,mode:0o700});
     await page.goto(project,{waitUntil:'domcontentloaded'});
-    await pause('Confirm the project is visible in VNC and its sidebar is expanded, then press Enter. ');
-    if (/just a moment/i.test(await page.title())) throw Error('Verification page; export stopped.');
     const projectId = new URL(project).pathname.split('/')[2];
-    const container = page.locator('div[data-sidebar-project-kind][data-sidebar-project-container-id="project:' + projectId + '"]');
+    const projectSelector = 'div[data-sidebar-project-kind][data-sidebar-project-container-id="project:' + projectId + '"]';
+    await pause('Complete any required sign-in manually. Open the exact project in VNC, expand its sidebar, then press Enter. ');
+    page = await selectTab(project, projectSelector+' [role="list"][aria-label]');
+    console.log('[browser] project tab selected');
+    const container = page.locator(projectSelector);
     const list = container.locator('[role="list"][aria-label]');
     await list.waitFor({state:'visible',timeout:15000});
     const found = new Map();
@@ -83,7 +107,8 @@ try {
         const turns=page.locator('main [data-message-author-role]');
         await turns.first().waitFor({timeout:20000});
         await pause('Verify the chat and scroll/load all messages if needed; Enter to capture. ');
-        const messages=await turns.evaluateAll(nodes=>nodes.map(n=>({role:n.getAttribute('data-message-author-role'),id:n.getAttribute('data-message-id'),text:n.innerText})).filter(m=>m.text.trim()));
+        page = await selectTab(url,'main [data-message-author-role]');
+        const messages=await page.locator('main [data-message-author-role]').evaluateAll(nodes=>nodes.map(n=>({role:n.getAttribute('data-message-author-role'),id:n.getAttribute('data-message-id'),text:n.innerText})).filter(m=>m.text.trim()));
         if(!messages.length) throw Error('No rendered messages');
         const id=new URL(url).pathname.split('/').filter(Boolean).at(-1);
         const title=rows[i].title || await page.title();
@@ -100,4 +125,4 @@ try {
     }
     if(failures)process.exitCode=1;
   }
-} finally {await context.close();}
+} finally {await context.close().catch(()=>{});}
