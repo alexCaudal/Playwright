@@ -135,7 +135,7 @@ try {
         try{
           const saved=JSON.parse(await readFile(path.join(out,rows[i].id+'.json'),'utf8'));
           const md=await readFile(path.join(out,rows[i].id+'.md'),'utf8');
-          if(saved.schemaVersion!==3 || saved.projectId!==projectId || saved.id!==rows[i].id || !saved.messages?.length || !md.trim())pending.push(i);
+          if(saved.schemaVersion!==3 || saved.projectId!==projectId || saved.id!==rows[i].id || !saved.messages?.length || !md.trim() || saved.scanReport?.startReached!==true || saved.scanReport?.endReached!==true || !Array.isArray(saved.scanReport?.warnings) || saved.scanReport.warnings.length!==0)pending.push(i);
         }catch{pending.push(i);}
       }
       indexes=pending;
@@ -143,7 +143,7 @@ try {
     }
     if(indexes.some(i=>!Number.isInteger(i)||i<0||i>=urls.length)) throw Error('Invalid selection');
     let failures=0;
-    let savedCount=0, skipped=0;
+    let savedCount=0, skipped=0, drafts=0;
     batch: for(const i of indexes){
       const url=urls[i];
       for(;;){
@@ -198,11 +198,33 @@ try {
           if(!result.turns.length)throw Error('No rendered turn keys; scan stopped, inspect browser manually.');
           return result;
         }
-        await sc.evaluate(n=>{n.scrollTop=0;});
-        await page.waitForTimeout(500);
-        let startReached=false;
+        const signature=x=>JSON.stringify(x.turns.map(t=>[t.key,t.messages]));
+        async function stabilizeBoundary(atEnd){
+          let last=null;
+          for(let attempt=1;attempt<=5;attempt++){
+            await sc.evaluate((n,end)=>{n.scrollTop=end?n.scrollHeight:0;},atEnd);
+            await page.waitForTimeout(500);
+            const a=await snapshot();
+            await page.waitForTimeout(350);
+            const b=await snapshot();
+            last=b;
+            const near=x=>atEnd?x.max-x.top<=3:x.top<3;
+            if(near(a)&&near(b)&&Math.abs(a.top-b.top)<2&&Math.abs(a.max-b.max)<3&&signature(a)===signature(b)){
+              console.log('[boundary]',atEnd?'end':'start','confirmed',attempt,Math.round(b.top),'/',Math.round(b.max));
+              return {ok:true,snap:b};
+            }
+            console.log('[boundary]',atEnd?'end':'start','retry',attempt,Math.round(b.top),'/',Math.round(b.max));
+          }
+          return {ok:false,snap:last};
+        }
+        const start=await stabilizeBoundary(false);
+        let startReached=start.ok;
+        if(!startReached){
+          warnings.add('Start boundary did not stabilize');
+          console.log('[scan] Start boundary unconfirmed; will save diagnostic draft only');
+        }
         for(let step=0;step<2000;step++){
-          let snap=await snapshot();
+          let snap=step===0?start.snap:await snapshot();
           // Allow virtualized content to settle before accumulating.
           for(let attempt=0;attempt<5;attempt++){
             await page.waitForTimeout(250);
@@ -213,7 +235,7 @@ try {
             if(stable)break;
             if(attempt===4)warnings.add('Some snapshots did not settle');
           }
-          if(step===0)startReached=snap.top<3;
+          if(step===0 && snap.top>=3){startReached=false;warnings.add('Start position changed before capture');}
           scans++;
           const keys=snap.turns.map(t=>t.key);
           if(previous.length&&!keys.some(k=>previous.includes(k)))warnings.add('Adjacent snapshots had no shared turn key');
@@ -232,7 +254,14 @@ try {
             }
           }
           if(step%10===0)console.log('[scan]',Math.round(snap.top),'/',Math.round(snap.max),'turns:',blocks.size);
-          if(snap.top>=snap.max-3){endReached=true;break;}
+          if(snap.top>=snap.max-3){
+            const end=await stabilizeBoundary(true);
+            // Capture the confirmed endpoint in the next iteration if it contains new content.
+            if(end.ok && signature(end.snap)===signature(snap) && Math.abs(end.snap.max-snap.max)<3){endReached=true;break;}
+            if(end.ok){continue;}
+            warnings.add('End boundary did not stabilize');
+            break;
+          }
           const target=Math.min(snap.max,snap.top+Math.max(50,snap.height*0.45));
           await sc.evaluate((n,y)=>{n.scrollTop=y;},target);
           await page.waitForTimeout(250);
@@ -245,15 +274,24 @@ try {
         if(ordered.some(t=>!t.messages.length))warnings.add('One or more turns had no recognized text');
         const scanReport={scans,turns:ordered.length,startReached,endReached,warnings:[...warnings]};
         console.log('[scan report]',JSON.stringify(scanReport));
-        if(!startReached||!endReached)throw Error('Incomplete traversal; no final snapshot written');
         const messages=ordered.flatMap(t=>t.messages.map((m,i)=>({...m,turnKey:t.key,positionInTurn:i})));
         messages.forEach((m,i)=>{m.index=i+1;m.textHash=hash(m.text);});
         console.log('Parsed roles:',JSON.stringify(messages.reduce((a,m)=>(a[m.role]=(a[m.role]||0)+1,a),{})));
-        if(!messages.length) throw Error('No rendered messages');
+        if(!messages.length)warnings.add('No rendered messages');
         const id=new URL(url).pathname.split('/').filter(Boolean).at(-1);
         const title=await page.title() || rows[i].title;
         const payload={schemaVersion:3,id,projectId,url:page.url(),title,messages};
+        scanReport.warnings=[...warnings];
         const digest=hash(JSON.stringify(payload));
+        if(!startReached || !endReached || warnings.size || !messages.length){
+          const dir=path.join(out,'diagnostics');
+          await mkdir(dir,{recursive:true,mode:0o700});
+          const draft=path.join(dir,id+'-'+Date.now()+'.partial.json');
+          await save(draft,JSON.stringify({...payload,digest,capturedAt:new Date().toISOString(),scanReport,completeness:'partial diagnostic only; not for ingestion'},null,2)+'\n');
+          drafts++;
+          console.log('[draft]',draft,'messages:',messages.length);
+          throw Error('Scan validation failed; final snapshot left unchanged');
+        }
         const file=path.join(out,id+'.json');
         let old;
         try {old=JSON.parse(await readFile(file,'utf8'));} catch(e){if(e.code!=='ENOENT')throw e;}
@@ -272,7 +310,7 @@ try {
       }
       }
     }
-    console.log('[batch report]',JSON.stringify({saved:savedCount,skipped,failedAttempts:failures,selected:indexes.length}));
+    console.log('[batch report]',JSON.stringify({saved:savedCount,skipped,drafts,failedAttempts:failures,selected:indexes.length,unfinished:indexes.length-savedCount-skipped}));
     if(failures)process.exitCode=1;
     const next=await pause('Batch finished. Enter to start another batch in the same browser, q to exit: ');
     if(next.trim().toLowerCase()==='q')break;
