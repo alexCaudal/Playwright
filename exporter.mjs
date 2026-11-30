@@ -62,9 +62,8 @@ try {
       }
     }
     let active=await waitForProject();
-    if(!active)return;
+    while(active){
     page=active;
-    for(;;){
     console.log('[browser] project tab selected');
     const container = page.locator(projectSelector);
     const list = container.locator('[role="list"][aria-label]');
